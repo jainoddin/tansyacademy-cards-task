@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useCallback } from 'react';
+import { useRouter } from 'next/navigation';
 import {
   collection,
   addDoc,
@@ -8,11 +9,11 @@ import {
   updateDoc,
   deleteDoc,
   doc,
-  serverTimestamp,
   query,
-  orderBy,
+  where,
 } from 'firebase/firestore';
 import { db, isFirebaseConfigured } from '@/lib/firebase';
+import { useAuth } from '@/lib/auth-context';
 
 /* ─── Types ────────────────────────────────────────────────── */
 type Priority = 'high' | 'medium' | 'low';
@@ -243,7 +244,7 @@ function SetupScreen() {
             ['1', 'Go to', 'https://console.firebase.google.com', 'Firebase Console'],
             ['2', 'Create a project → Add Web App → copy config', '', ''],
             ['3', 'Create Firestore Database (test mode)', '', ''],
-            ['4', 'Paste keys in .env.local (shown below)', '', ''],
+            ['4', 'Paste keys in .env (shown below)', '', ''],
             ['5', 'Restart dev server: Ctrl+C → npm run dev', '', ''],
           ].map(([n, text, href, label]) => (
             <div key={n} style={{ display: 'flex', gap: 12, marginBottom: 14, alignItems: 'flex-start' }}>
@@ -267,6 +268,9 @@ NEXT_PUBLIC_FIREBASE_APP_ID=1:123:web:abc...`}</pre>
 
 /* ─── Main Page ─────────────────────────────────────────────── */
 export default function HomePage() {
+  const router = useRouter();
+  const { user, loading: authLoading, signOut } = useAuth();
+
   const [tasks,        setTasks]        = useState<Task[]>([]);
   const [loading,      setLoading]      = useState(true);
   const [saving,       setSaving]       = useState(false);
@@ -278,38 +282,65 @@ export default function HomePage() {
   const [deleteTarget, setDeleteTarget] = useState<Task | null>(null);
   const { toasts, show } = useToast();
 
+  /* ─ Route Guard ─ */
+  useEffect(() => {
+    if (!authLoading && !user) {
+      router.push('/signin');
+    }
+  }, [user, authLoading, router]);
+
   /* ─ Subscribe to Firestore ─ */
   useEffect(() => {
-    if (!isFirebaseConfigured || !db) return;
-    const q = query(collection(db, 'tasks'), orderBy('createdAt', 'desc'));
+    if (!isFirebaseConfigured || !db || !user) return;
+    
+    // Isolation: only query tasks belonging to the current user
+    const q = query(
+      collection(db, 'tasks'),
+      where('userId', '==', user.uid)
+    );
+
     const unsub = onSnapshot(
       q,
       snap => {
-        setTasks(
-          snap.docs.map(d => {
-            const data = d.data();
-            return {
-              id: d.id,
-              title: data.title || 'Untitled Task',
-              description: data.description || '',
-              category: data.category || 'General',
-              priority: (data.priority || 'medium') as Priority,
-              completed: !!data.completed,
-              createdAt: data.createdAt?.toDate() ?? null,
-            };
-          })
-        );
+        const tasksData = snap.docs.map(d => {
+          const data = d.data();
+          return {
+            id: d.id,
+            title: data.title || 'Untitled Task',
+            description: data.description || '',
+            category: data.category || 'General',
+            priority: (data.priority || 'medium') as Priority,
+            completed: !!data.completed,
+            createdAt: data.createdAt?.toDate() ?? null,
+          };
+        });
+
+        // Client-side sort by createdAt descending to avoid index creation errors
+        tasksData.sort((a, b) => {
+          const timeA = a.createdAt ? a.createdAt.getTime() : 0;
+          const timeB = b.createdAt ? b.createdAt.getTime() : 0;
+          return timeB - timeA;
+        });
+
+        setTasks(tasksData);
         setLoading(false);
       },
       () => {
         setLoading(false);
-        show('Failed to load tasks — check Firebase config', 'error');
+        show('Failed to load tasks — check Firestore rules or configuration', 'error');
       }
     );
     return unsub;
-  }, [show]);
+  }, [user, show]);
 
   if (!isFirebaseConfigured) return <SetupScreen />;
+  if (authLoading || !user) {
+    return (
+      <div className="page-wrapper" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '100vh' }}>
+        <div className="spinner" style={{ width: 40, height: 40, borderWidth: 4 }} />
+      </div>
+    );
+  }
 
   /* ─ Create ─ */
   const handleCreate = async (form: FormData) => {
@@ -319,6 +350,7 @@ export default function HomePage() {
         ...form,
         completed: false,
         createdAt: new Date(),
+        userId: user.uid,
       });
       show('Task created ✅');
       setDrawerOpen(false);
@@ -398,6 +430,16 @@ export default function HomePage() {
     { key: 'low',       label: '🟢 Low' },
   ];
 
+  const handleSignOut = async () => {
+    try {
+      await signOut();
+      show('Logged out successfully');
+      router.push('/signin');
+    } catch {
+      show('Failed to log out', 'error');
+    }
+  };
+
   return (
     <div className="page-wrapper">
       {/* Header */}
@@ -407,12 +449,33 @@ export default function HomePage() {
             <div className="logo-icon">⚡</div>
             <span className="logo-text">TaskFlow</span>
           </div>
-          <div className="header-stats">
-            <div className="stat-chip"><span className="stat-dot violet" />{total} Total</div>
-            <div className="stat-chip"><span className="stat-dot green"  />{completed} Done</div>
-            {highCount > 0 && (
-              <div className="stat-chip"><span className="stat-dot orange" />{highCount} Urgent</div>
-            )}
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '20px' }}>
+            <div className="header-stats">
+              <div className="stat-chip"><span className="stat-dot violet" />{total} Total</div>
+              <div className="stat-chip"><span className="stat-dot green"  />{completed} Done</div>
+              {highCount > 0 && (
+                <div className="stat-chip"><span className="stat-dot orange" />{highCount} Urgent</div>
+              )}
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <div className="user-profile-chip">
+                {user.photoURL ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img src={user.photoURL} alt={user.displayName || 'User'} className="user-avatar" />
+                ) : (
+                  <div className="user-avatar" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.75rem', fontWeight: 'bold' }}>
+                    {user.displayName ? user.displayName.slice(0, 2).toUpperCase() : 'U'}
+                  </div>
+                )}
+                <span>{user.displayName || user.email}</span>
+              </div>
+              
+              <button className="btn-signout" onClick={handleSignOut} title="Sign Out">
+                🚪 <span>Exit</span>
+              </button>
+            </div>
           </div>
         </div>
       </header>
